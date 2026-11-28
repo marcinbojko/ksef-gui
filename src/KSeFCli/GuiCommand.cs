@@ -89,7 +89,8 @@ public class GuiCommand : IWithConfigCommand
         string? SmtpPassword = null,
         string? SmtpFrom = null,
         bool? ShowIncomeChart = null,
-        Dictionary<string, ProfilePrefs>? ProfilePrefs = null);
+        Dictionary<string, ProfilePrefs>? ProfilePrefs = null,
+        List<DescriptionRule>? DescriptionRules = null);
 
     private record ProfileEditorData(
         string Name,
@@ -503,6 +504,27 @@ public class GuiCommand : IWithConfigCommand
                 setupRequired = _setupRequired,
             });
         };
+        server.OnLoadDescRules = () =>
+        {
+            GuiPrefs prefs = LoadPrefs(throwOnReadFailure: true);
+            object[] rules = (prefs.DescriptionRules ?? [])
+                .Select(r => (object)new { field = r.Field ?? "", value = r.Value ?? "", label = r.Label ?? "", ignore = r.Ignore })
+                .ToArray();
+            return Task.FromResult<object>(rules);
+        };
+        server.OnLoadDescValues = () => Task.FromResult<object>(CollectDescValues());
+        server.OnSaveDescRules = (json) =>
+        {
+            List<DescriptionRule> parsed = JsonSerializer.Deserialize<List<DescriptionRule>>(
+                json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? [];
+            List<DescriptionRule> cleaned = DescriptionRules.Clean(parsed);
+            // An unreadable prefs file fails the save instead of overwriting the user's settings.
+            GuiPrefs existing = LoadPrefs(throwOnReadFailure: true);
+            SavePrefs(existing with { DescriptionRules = cleaned });
+            Log.LogInformation($"[desc-rules] Saved {cleaned.Count} rule(s)");
+            return Task.CompletedTask;
+        };
+        server.OnBrowserDownloadDescriptions = BrowserDownloadDescriptionsAsync;
         server.OnSavePrefs = (json) =>
         {
             using JsonDocument doc = JsonDocument.Parse(json);
@@ -552,7 +574,9 @@ public class GuiCommand : IWithConfigCommand
                 ShowIncomeChart: !root.TryGetProperty("showIncomeChart", out JsonElement sic) || sic.GetBoolean(),
                 // Preserve ProfilePrefs from disk — JS savePrefs() never sends it,
                 // so this prevents webhook URLs from being wiped on every prefs save.
-                ProfilePrefs: existingPrefs.ProfilePrefs);
+                ProfilePrefs: existingPrefs.ProfilePrefs,
+                // Description rules have their own endpoint; keep them across prefs saves.
+                DescriptionRules: existingPrefs.DescriptionRules);
             SavePrefs(newPrefs);
             Log.LogInformation($"[prefs] Saved — autoRefresh={newPrefs.AutoRefreshMinutes ?? 0}min, darkMode={newPrefs.DarkMode ?? false}, smtpHost={newPrefs.SmtpHost ?? "(none)"}");
             Log.ConfigureLogging(Verbose, Quiet, jsonConsoleLog);
@@ -2007,6 +2031,221 @@ public class GuiCommand : IWithConfigCommand
         string fileName = $"summary-{monthKey}.csv";
         return Task.FromResult<(System.IO.Stream, string, string)>((new System.IO.MemoryStream(bytes), "text/csv; charset=utf-8", fileName));
     }
+
+    // Ownership of the returned Stream is transferred to the caller (WebProgressServer).
+    [System.Diagnostics.CodeAnalysis.SuppressMessage("Reliability", "CA2000",
+        Justification = "Stream ownership is transferred to the caller which disposes it.")]
+    private async Task<(System.IO.Stream Data, string ContentType, string FileName)> BrowserDownloadDescriptionsAsync(
+        DescListParams listParams, CancellationToken ct)
+    {
+        SearchParams requested = new(listParams.SubjectType, listParams.From, listParams.To, listParams.DateType);
+        List<InvoiceSummary> filtered = await GetInvoicesForListAsync(requested, listParams.Currencies, ct).ConfigureAwait(false);
+        List<DescriptionRule> rules = LoadPrefs().DescriptionRules ?? [];
+
+        Log.LogInformation($"[desc-list] profile '{ActiveProfile}', subject={requested.SubjectType}, from={requested.From}, to={requested.To ?? "–"}, dateType={requested.DateType}, invoices={filtered.Count}, rules={rules.Count}");
+
+        List<(string InvoiceNumber, string Label)> entries = new(filtered.Count);
+        int failed = 0;
+        int done = 0;
+        // Seller and description rules are decided from the search metadata; only rules on
+        // additional info need the invoice XML (and thus KSeF requests).
+        bool needsXml = DescriptionRules.NeedsXml(rules);
+        int ignoredCount = 0;
+        foreach (InvoiceSummary inv in filtered)
+        {
+            ct.ThrowIfCancellationRequested();
+            string seller = inv.Seller?.Name ?? "";
+            IReadOnlyList<(string Klucz, string Wartosc)> additional = [];
+
+            // An invoice ignored by seller is dropped before any XML is fetched.
+            if (rules.Count > 0 && DescriptionRules.Evaluate(seller, additional, rules).Ignored)
+            {
+                ignoredCount++;
+                done++;
+                continue;
+            }
+
+            if (needsXml)
+            {
+                try
+                {
+                    // Cached XML is served instantly; only uncached invoices hit KSeF
+                    // (the shared helper retries on HTTP 429).
+                    string xml = await GetOrCacheInvoiceXmlAsync(inv.KsefNumber, ct).ConfigureAwait(false);
+                    additional = KSeFInvoiceParser.Parse(xml).DodatkowyOpis;
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    failed++;
+                    Log.LogWarning($"[desc-list] {inv.KsefNumber}: {ex.GetType().Name}: {ex.Message}");
+                }
+            }
+
+            (bool ignored, string label) = DescriptionRules.Evaluate(seller, additional, rules);
+            if (ignored)
+            {
+                ignoredCount++;
+            }
+            else
+            {
+                entries.Add((string.IsNullOrWhiteSpace(inv.InvoiceNumber) ? inv.KsefNumber : inv.InvoiceNumber, label));
+            }
+
+            done++;
+            if (_server != null)
+            {
+                await _server.SendEventAsync("desc_progress", new { current = done, total = filtered.Count, failed }).ConfigureAwait(false);
+            }
+        }
+
+        if (failed > 0)
+        {
+            // An invoice we could not read would look like "no rule matched" — misleading for the
+            // accountant. Fail instead; fetched XMLs stay cached, so a retry only fetches the rest.
+            throw new InvalidOperationException(
+                $"Nie udało się pobrać {failed} z {filtered.Count} faktur (np. limit zapytań KSeF). " +
+                "Spróbuj ponownie za chwilę — pobrane faktury są zapamiętane i nie będą pobierane drugi raz.");
+        }
+
+        Log.LogInformation($"[desc-list] listed={entries.Count}, ignored={ignoredCount}");
+        if (entries.Count == 0)
+        {
+            throw new InvalidOperationException("Wszystkie faktury zostały pominięte przez reguły „Ignoruj”.");
+        }
+
+        byte[] bom = [0xEF, 0xBB, 0xBF];
+        byte[] content = Encoding.UTF8.GetBytes(DescriptionRules.BuildList(entries));
+        string range = string.IsNullOrWhiteSpace(requested.To) ? requested.From : $"{requested.From}_{requested.To}";
+        range = System.Text.RegularExpressions.Regex.Replace(range, @"[^0-9A-Za-z_-]", "");
+        return (new System.IO.MemoryStream([.. bom, .. content]), "text/plain; charset=utf-8", $"opisy-{(range.Length == 0 ? "lista" : range)}.txt");
+    }
+
+    /// <summary>
+    /// Values the rule editor can offer: seller names of the loaded invoices, and the keys/values of
+    /// "Dodatkowy opis" read from XMLs that are already in the local cache (no KSeF requests).
+    /// </summary>
+    private object CollectDescValues()
+    {
+        List<InvoiceSummary> invoices = _cachedInvoices?.ToList() ?? [];
+        List<string> sellers = invoices
+            .Select(i => i.Seller?.Name?.Trim() ?? "")
+            .Where(n => n.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(n => n, StringComparer.CurrentCultureIgnoreCase)
+            .ToList();
+
+        Dictionary<string, SortedSet<string>> fields = new(StringComparer.OrdinalIgnoreCase);
+        int fromCache = 0;
+        try
+        {
+            string profileKey = GetProfileCacheKey();
+            foreach (InvoiceSummary inv in invoices)
+            {
+                string? xml = _invoiceCache.TryGetXml(profileKey, inv.KsefNumber);
+                if (xml == null)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    fromCache++;
+                    foreach ((string klucz, string wartosc) in KSeFInvoiceParser.Parse(xml).DodatkowyOpis)
+                    {
+                        string k = klucz.Trim();
+                        string v = wartosc.Trim();
+                        if (k.Length == 0 || v.Length == 0)
+                        {
+                            continue;
+                        }
+
+                        if (!fields.TryGetValue(k, out SortedSet<string>? set))
+                        {
+                            set = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+                            fields[k] = set;
+                        }
+
+                        set.Add(v);
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    Log.LogDebug($"[desc-values] skipping unparsable cached XML {inv.KsefNumber}: {ex.Message}");
+                }
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Log.LogWarning($"[desc-values] could not read the XML cache: {ex.Message}");
+        }
+
+        Log.LogInformation($"[desc-values] sellers={sellers.Count}, additional-info keys={fields.Count}, cached XML read={fromCache}/{invoices.Count}");
+        return new
+        {
+            sellers,
+            fields = fields.ToDictionary(kv => kv.Key, kv => kv.Value.ToArray()),
+            invoices = invoices.Count,
+            cachedXml = fromCache,
+        };
+    }
+
+    /// <summary>
+    /// Invoices for the description list. Reuses the list loaded in the GUI when it came from the
+    /// same search filters; otherwise queries KSeF with the requested filters. The shared cache is
+    /// left untouched in that case: the table's row indices refer to it. The currency chips narrow
+    /// the result either way (empty = all currencies).
+    /// </summary>
+    private async Task<List<InvoiceSummary>> GetInvoicesForListAsync(
+        SearchParams requested, string[]? currencies, CancellationToken ct)
+    {
+        List<InvoiceSummary> source;
+        List<InvoiceSummary>? cached = _cachedInvoices?.ToList();
+        if (cached is { Count: > 0 } && SameSearch(_lastSearchParams, requested))
+        {
+            source = cached;
+        }
+        else
+        {
+            if (_scope == null || _ksefClient == null)
+            {
+                throw new InvalidOperationException("Brak aktywnej sesji KSeF. Kliknij „Autoryzuj”, a potem spróbuj ponownie.");
+            }
+
+            Log.LogInformation("[desc-list] loaded list does not match the filters — querying KSeF");
+            InvoiceQueryFilters filters = await BuildFiltersAsync(requested, ct).ConfigureAwait(false);
+            string accessToken = await GetAccessToken(_scope, ct).ConfigureAwait(false);
+            (List<InvoiceSummary> all, bool truncated) = await FetchAllPagesAsync(_ksefClient, filters, accessToken, ct).ConfigureAwait(false);
+            if (truncated)
+            {
+                throw new InvalidOperationException("Wyniki obcięte — KSeF zwraca maks. 10 000 faktur. Zawęź zakres dat.");
+            }
+
+            source = all;
+        }
+
+        HashSet<string> wanted = (currencies ?? []).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        List<InvoiceSummary> result = source
+            .Where(i => wanted.Count == 0 || wanted.Contains(i.Currency ?? ""))
+            .OrderBy(i => i.IssueDate)
+            .ToList();
+        if (result.Count == 0)
+        {
+            throw new InvalidOperationException("Brak faktur dla wybranych filtrów.");
+        }
+
+        return result;
+    }
+
+    private static bool SameSearch(SearchParams? a, SearchParams b) =>
+        a != null
+        && string.Equals(a.SubjectType, b.SubjectType, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(a.From, b.From, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(a.To ?? "", b.To ?? "", StringComparison.OrdinalIgnoreCase)
+        && string.Equals(a.DateType, b.DateType, StringComparison.OrdinalIgnoreCase);
 
     private static (string MonthKey, List<InvoiceSummary> Filtered) ParseAndFilterSummary(
         List<InvoiceSummary>? cached, string month)

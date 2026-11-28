@@ -12,6 +12,8 @@ internal record SearchParams(string SubjectType, string From, string? To, string
 internal record DownloadParams(string OutputDir, int[]? SelectedIndices, bool CustomFilenames, bool ExportXml = true, bool ExportJson = false, bool ExportPdf = true, bool SeparateByNip = false, string? PdfColorScheme = null, string? SubjectType = null);
 internal record CheckExistingParams(string OutputDir, bool CustomFilenames, bool SeparateByNip, string? SubjectType = null);
 internal record DownloadSummaryParams(string OutputDir, string Month, bool SeparateByNip = false);
+/// <summary>Filters for the "invoice number - description" list: the search form values plus the currency chips.</summary>
+internal record DescListParams(string SubjectType, string From, string? To, string DateType, string[]? Currencies = null);
 internal record BrowserDownloadParams(int[]? Indices, string? PdfColorScheme = null, string? Month = null, bool CustomFilenames = false);
 
 internal sealed class WebProgressServer : IDisposable
@@ -42,6 +44,18 @@ internal sealed class WebProgressServer : IDisposable
 
     /// <summary>Called when the user requests a monthly summary CSV for browser download. Returns (stream, contentType, fileName).</summary>
     public Func<DownloadSummaryParams, CancellationToken, Task<(System.IO.Stream Data, string ContentType, string FileName)>>? OnBrowserDownloadSummary { get; set; }
+
+    /// <summary>Called when the user requests the monthly "invoice number - description" list for browser download.</summary>
+    public Func<DescListParams, CancellationToken, Task<(System.IO.Stream Data, string ContentType, string FileName)>>? OnBrowserDownloadDescriptions { get; set; }
+
+    /// <summary>Returns the saved description rules (JSON-serializable).</summary>
+    public Func<Task<object>>? OnLoadDescRules { get; set; }
+
+    /// <summary>Returns values the rule editor can offer (sellers, additional-info keys and values).</summary>
+    public Func<Task<object>>? OnLoadDescValues { get; set; }
+
+    /// <summary>Persists the description rules (receives JSON array of rules).</summary>
+    public Func<string, Task>? OnSaveDescRules { get; set; }
 
     /// <summary>Called when the user requests ad-hoc browser download. Returns (stream, contentType, fileName). Caller disposes the stream.</summary>
     public Func<BrowserDownloadParams, CancellationToken, Task<(System.IO.Stream Data, string ContentType, string FileName)>>? OnBrowserDownload { get; set; }
@@ -511,6 +525,84 @@ internal sealed class WebProgressServer : IDisposable
                 string filePath = await OnDownloadSummary(sumParams, ct).ConfigureAwait(false);
                 return JsonSerializer.Serialize(new { ok = true, filePath });
             }).ConfigureAwait(false);
+        }
+        else if (path == "/desc-rules" && method == "GET")
+        {
+            await HandleAction(ctx, ct, async () =>
+            {
+                object rules = OnLoadDescRules == null ? Array.Empty<object>() : await OnLoadDescRules().ConfigureAwait(false);
+                return JsonSerializer.Serialize(rules);
+            }).ConfigureAwait(false);
+        }
+        else if (path == "/desc-values" && method == "GET")
+        {
+            await HandleAction(ctx, ct, async () =>
+            {
+                object values = OnLoadDescValues == null ? new { sellers = Array.Empty<string>() } : await OnLoadDescValues().ConfigureAwait(false);
+                return JsonSerializer.Serialize(values);
+            }).ConfigureAwait(false);
+        }
+        else if (path == "/desc-rules" && method == "POST")
+        {
+            await HandleAction(ctx, ct, async () =>
+            {
+                using StreamReader bodyReader = new(ctx.Request.InputStream, ctx.Request.ContentEncoding);
+                string body = await bodyReader.ReadToEndAsync(ct).ConfigureAwait(false);
+                if (OnSaveDescRules != null)
+                {
+                    await OnSaveDescRules(body).ConfigureAwait(false);
+                }
+
+                return JsonSerializer.Serialize(new { ok = true });
+            }).ConfigureAwait(false);
+        }
+        else if (path == "/download-descriptions-browser" && method == "POST")
+        {
+            if (OnBrowserDownloadDescriptions == null)
+            {
+                WriteErrorResponse(ctx, 501, "Description list not configured");
+                ctx.Response.Close();
+                return;
+            }
+            try
+            {
+                using StreamReader bodyReader = new(ctx.Request.InputStream, ctx.Request.ContentEncoding);
+                string body = await bodyReader.ReadToEndAsync(ct).ConfigureAwait(false);
+                DescListParams listParams = JsonSerializer.Deserialize<DescListParams>(body, new JsonSerializerOptions { PropertyNameCaseInsensitive = true })
+                    ?? throw new InvalidOperationException("Brak parametrów listy opisów.");
+                (System.IO.Stream dataStream, string contentType, string fileName) = await OnBrowserDownloadDescriptions(listParams, ct).ConfigureAwait(false);
+                await using (dataStream.ConfigureAwait(false))
+                {
+                    ctx.Response.StatusCode = 200;
+                    ctx.Response.ContentType = contentType;
+                    string safeBase = Path.GetFileName(fileName);
+                    if (string.IsNullOrWhiteSpace(safeBase)) { safeBase = "opisy.txt"; }
+                    safeBase = System.Text.RegularExpressions.Regex.Replace(safeBase, @"[\x00-\x1F\x7F""\\]", "_");
+                    string encoded = Uri.EscapeDataString(safeBase);
+                    ctx.Response.Headers["Content-Disposition"] = $"attachment; filename=\"{safeBase}\"; filename*=UTF-8''{encoded}";
+                    if (dataStream.CanSeek) { dataStream.Seek(0, System.IO.SeekOrigin.Begin); ctx.Response.ContentLength64 = dataStream.Length; }
+                    await dataStream.CopyToAsync(ctx.Response.OutputStream, ct).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                Log.LogInformation("[desc-list] Cancelled by client.");
+            }
+            catch (InvalidOperationException ex)
+            {
+                Log.LogWarning($"[desc-list] Validation error: {ex.Message}");
+                WriteErrorResponse(ctx, 400, ex.Message);
+            }
+            catch (Exception ex)
+            {
+                Log.LogError($"[desc-list] {ex.GetType().Name}: {ex.Message}");
+                WriteErrorResponse(ctx, 500, "Internal server error");
+            }
+            finally
+            {
+                try { ctx.Response.Close(); }
+                catch (ObjectDisposedException) { }
+            }
         }
         else if (path == "/download-summary-browser" && method == "POST")
         {
@@ -1265,6 +1357,8 @@ body.dark .pref-label{color:#aaa}
     <button class="btn-prefs" id="btnPrefs" onclick="togglePrefs()" title="Preferencje">&#9881; Preferencje</button>
     <button class="btn-config" id="btnConfig" onclick="openConfigEditor()" title="Edytor konfiguracji">&#9998; Konfiguracja</button>
     <button class="btn-about" onclick="openAbout()" title="O programie">&#9432; O programie</button>
+    <button class="btn-success" id="btnDescList" onclick="doDescList()" style="background:#00796b" title="Lista: numer faktury - opis (wg reguł) dla miesiąca z pola Od">Lista opisów</button>
+    <button class="btn-success" id="btnDescRules" onclick="openDescRules()" style="background:#546e7a" title="Edytuj reguły opisów faktur">Reguły opisów</button>
     <button class="btn-danger" onclick="doQuit()" title="Zamknij serwer GUI" style="margin-left:auto">&#9746; Zakoncz</button>
   </div>
 </div>
@@ -1501,6 +1595,30 @@ body.dark .pref-label{color:#aaa}
     </div>
   </div>
 </div>
+<div class="modal-overlay" id="descRulesModal">
+  <div class="modal" style="width:720px;max-width:95vw;max-height:85vh;display:flex;flex-direction:column">
+    <div class="modal-header">
+      <h2>Reguły opisów faktur</h2>
+      <button class="modal-close" onclick="closeDescRules()">&times;</button>
+    </div>
+    <div style="padding:1rem 1.4rem;overflow-y:auto;flex:1;font-size:.88rem">
+      <p style="color:#666;margin:0 0 .6rem">Reguła działa, gdy wskazane <b>pole</b> ma podaną <b>wartość</b>. Pole to <b>Sprzedawca</b> albo klucz z &bdquo;Dodatkowych informacji&rdquo; faktury (np. <b>VIN</b>, <b>Umowa</b>; puste = dowolny klucz). Pasująca reguła nadaje fakturze <b>opis</b>; z zaznaczonym <b>Ignoruj</b> faktura w ogóle nie trafia na listę.</p>
+      <p style="color:#666;margin:0 0 .8rem">Ignorować można też po nadanym opisie: wpisz w polu <b>Opis</b>. Wielkość liter i spacje na brzegach nie mają znaczenia. Wartości podpowiadają się z wczytanych faktur (dodatkowe informacje &mdash; tylko z faktur już pobranych do pamięci podręcznej).</p>
+      <datalist id="drFieldList"></datalist>
+      <table style="width:100%;border-collapse:collapse">
+        <thead><tr><th style="text-align:left;width:20%">Pole</th><th style="text-align:left">Wartość</th><th style="text-align:left;width:20%">Opis</th><th style="width:70px">Ignoruj</th><th style="width:36px"></th></tr></thead>
+        <tbody id="descRulesBody"></tbody>
+      </table>
+      <div id="descValuesInfo" style="color:#888;font-size:.8rem;margin-top:.5rem"></div>
+      <button class="btn-sm btn-outline" style="margin-top:.7rem" onclick="addDescRuleRow()">+ Dodaj regułę</button>
+      <div id="descRulesErr" style="color:#c62828;margin-top:.6rem;min-height:1.2em"></div>
+    </div>
+    <div style="padding:.8rem 1.4rem;display:flex;gap:.6rem;justify-content:flex-end;border-top:1px solid #ddd">
+      <button class="btn-sm btn-outline" onclick="closeDescRules()">Anuluj</button>
+      <button class="btn-success" onclick="saveDescRules()" style="padding:.4rem 1.2rem">Zapisz</button>
+    </div>
+  </div>
+</div>
 <div class="modal-overlay" id="aboutModal" onclick="this.classList.remove('visible')">
   <div class="modal" style="width:520px;max-height:80vh;display:flex;flex-direction:column" onclick="event.stopPropagation()">
     <div class="modal-header">
@@ -1657,6 +1775,10 @@ async function loadPrefs() {
 }
 // Kept so openPrefs() can wait for the startup load instead of sending a second request.
 let pendingPrefsLoad = loadPrefs();
+// Fill the table from the server's cached list on every page load (the server restores it from the
+// local database at startup); without this a refreshed page showed an empty list until "Szukaj".
+// Runs after prefs so the stored filter values are not overwritten by a late prefs response.
+pendingPrefsLoad.then(() => loadCachedInvoices());
 
 function applySetupMode(required) {
   const banner = $('setupBanner');
@@ -2547,6 +2669,13 @@ function connectSSE() {
         break;
       }
       case 'pdf_done': { markDone(d.current); break; }
+      case 'desc_progress': {
+        const pct = d.total > 0 ? Math.round(d.current * 100 / d.total) : 0;
+        bar.style.width = pct + '%'; bar.textContent = pct + '%';
+        $('btnDescList').innerHTML = '<span class="spinner">&#8635;</span> ' + d.current + '/' + d.total;
+        setStatus('Lista opisów: pobieranie faktur ' + d.current + ' / ' + d.total + ' (limity KSeF mogą to spowolnić)...', 'info');
+        break;
+      }
       case 'invoice_complete': { markDone(d.current); break; }
       case 'all_done':
         setStatus('Gotowe! Pobrano ' + (d.count || dlTotal) + ' faktur.', 'done');
@@ -2698,6 +2827,175 @@ function updateSummaryButtons() {
   const hasInvoices = total > 0;
   btnSummary.disabled = !hasInvoices || summaryInFlight;
   btnSummaryBrowser.disabled = !hasInvoices || summaryInFlight;
+  // Always available (only locked while a run is in progress); with no loaded invoices the
+  // server answers with a clear "search first" error.
+  $('btnDescList').disabled = summaryInFlight;
+}
+
+async function doDescList() {
+  // Open the result window right away, inside the click: browsers block pop-ups opened after an await.
+  let resultWin = null;
+  try { resultWin = window.open('', '_blank'); } catch { resultWin = null; }
+  if (resultWin) {
+    try { resultWin.document.title = 'Lista opisów'; resultWin.document.body.textContent = 'Generowanie listy opisów…'; } catch { /* ignore */ }
+  }
+  summaryInFlight = true; updateSummaryButtons();
+  setStatus('Generowanie listy opisów (pobieranie faktur)...', 'info');
+  clearTimeout(progressHideTimeoutId);
+  progressWrap.classList.add('visible');
+  bar.style.width = '0%'; bar.textContent = '0%';
+  connectSSE();
+  try {
+    // Same filters as "Szukaj" (+ the currency chips); the server reuses the loaded list when it
+    // matches these filters and otherwise queries KSeF itself.
+    const body = {
+      subjectType: $('subjectType').value,
+      from: monthToFrom($('fromDate').value) || 'thismonth',
+      to: monthToTo($('toDate').value) || null,
+      dateType: $('dateType').value,
+      currencies: [...activeCurrencies],
+    };
+    const res = await fetch('/download-descriptions-browser', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body) });
+    if (!res.ok) { let msg = 'HTTP ' + res.status; try { const e = await res.json(); msg = e.error || msg; } catch {} throw new Error(msg); }
+    const disposition = res.headers.get('Content-Disposition') || '';
+    const nameMatch = disposition.match(/filename="([^"]+)"/);
+    const fileName = nameMatch ? nameMatch[1] : 'opisy.txt';
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    if (resultWin && !resultWin.closed) {
+      // Show the plain text in the new window (easy to read and copy).
+      resultWin.location.href = url;
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      setStatus('Lista opisów otwarta w nowym oknie.', 'done');
+    } else {
+      // Pop-up blocked: fall back to a file download.
+      const a = document.createElement('a');
+      a.href = url; a.download = fileName;
+      document.body.appendChild(a); a.click();
+      setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 0);
+      setStatus('Przeglądarka zablokowała nowe okno — lista została pobrana jako plik.', 'done');
+    }
+    bar.style.width = '100%'; bar.textContent = '100%';
+  } catch (err) {
+    if (resultWin && !resultWin.closed) { try { resultWin.close(); } catch { /* ignore */ } }
+    setStatus('Błąd: ' + err.message, 'error');
+  } finally {
+    summaryInFlight = false; updateSummaryButtons();
+    $('btnDescList').textContent = 'Lista opisów';
+    clearTimeout(progressHideTimeoutId); progressHideTimeoutId = setTimeout(hideProgress, 1200);
+  }
+}
+
+let descValues = { sellers: [], fields: {} };
+let descRowSeq = 0;
+
+// Options for the "Wartość" box, depending on what the "Pole" box says.
+function descValueOptions(field) {
+  const f = (field || '').trim().toLowerCase();
+  if (f === 'sprzedawca') { return descValues.sellers || []; }
+  if (f === 'opis') {
+    return [...new Set([...$('descRulesBody').querySelectorAll('.dr-label')].map(i => i.value.trim()).filter(Boolean))];
+  }
+  const fields = descValues.fields || {};
+  const key = Object.keys(fields).find(k => k.toLowerCase() === f);
+  if (key) { return fields[key]; }
+  if (f === '') { return [...new Set(Object.values(fields).flat())]; }
+  return [];
+}
+
+function refreshDescValueList(tr) {
+  const dl = tr.querySelector('datalist');
+  const opts = descValueOptions(tr.querySelector('.dr-field').value);
+  dl.replaceChildren(...opts.map(v => { const o = document.createElement('option'); o.value = v; return o; }));
+}
+
+function addDescRuleRow(rule) {
+  const r = rule || { field: '', value: '', label: '', ignore: false };
+  const tr = document.createElement('tr');
+  const cell = (child) => {
+    const td = document.createElement('td');
+    td.style.padding = '2px 4px 2px 0';
+    td.appendChild(child); tr.appendChild(td); return td;
+  };
+  const mk = (cls, val, ph, listId) => {
+    const inp = document.createElement('input');
+    inp.type = 'text'; inp.className = cls; inp.value = val || ''; inp.placeholder = ph;
+    inp.style.width = '100%'; inp.style.boxSizing = 'border-box';
+    if (listId) { inp.setAttribute('list', listId); }
+    return inp;
+  };
+  const valueListId = 'drv-' + (++descRowSeq);
+  const field = mk('dr-field', r.field, 'Sprzedawca / VIN / Umowa', 'drFieldList');
+  const value = mk('dr-value', r.value, 'wybierz lub wpisz wartość', valueListId);
+  const label = mk('dr-label', r.label, 'np. WT191H');
+  const ignore = document.createElement('input');
+  ignore.type = 'checkbox'; ignore.className = 'dr-ignore'; ignore.checked = !!r.ignore;
+  ignore.title = 'Faktura pasująca do tej reguły nie trafi na listę';
+  const syncIgnore = () => {
+    label.disabled = ignore.checked;
+    if (ignore.checked) { label.placeholder = '(pomijana)'; } else { label.placeholder = 'np. WT191H'; }
+  };
+  ignore.onchange = syncIgnore; syncIgnore();
+  const dl = document.createElement('datalist'); dl.id = valueListId;
+
+  cell(field); const tdValue = cell(value); tdValue.appendChild(dl); cell(label);
+  const tdIgn = cell(ignore); tdIgn.style.textAlign = 'center';
+  const del = document.createElement('button');
+  del.type = 'button'; del.className = 'btn-sm btn-outline'; del.textContent = '×';
+  del.title = 'Usuń regułę';
+  del.onclick = () => tr.remove();
+  cell(del);
+
+  field.addEventListener('input', () => refreshDescValueList(tr));
+  value.addEventListener('focus', () => refreshDescValueList(tr));
+  label.addEventListener('input', () => refreshDescValueList(tr));
+  $('descRulesBody').appendChild(tr);
+  refreshDescValueList(tr);
+}
+
+async function openDescRules() {
+  $('descRulesErr').textContent = '';
+  $('descValuesInfo').textContent = '';
+  $('descRulesBody').replaceChildren();
+  $('descRulesModal').classList.add('visible');
+  // Suggestions are best-effort: the editor works without them.
+  try {
+    const vr = await fetch('/desc-values');
+    if (vr.ok) {
+      descValues = await vr.json();
+      const keys = Object.keys(descValues.fields || {});
+      $('drFieldList').replaceChildren(...['Sprzedawca', 'Opis', ...keys].map(k => { const o = document.createElement('option'); o.value = k; return o; }));
+      $('descValuesInfo').textContent = 'Podpowiedzi: sprzedawcy z ' + (descValues.invoices || 0) + ' wczytanych faktur; dodatkowe informacje z ' + (descValues.cachedXml || 0) + ' faktur w pamięci podręcznej (pobierz XML/PDF lub wygeneruj listę, aby je zwiększyć).';
+    }
+  } catch { /* no suggestions */ }
+  try {
+    const res = await fetch('/desc-rules');
+    if (!res.ok) { throw new Error('HTTP ' + res.status); }
+    const rules = await res.json();
+    (rules || []).forEach(addDescRuleRow);
+    if (!rules || rules.length === 0) { addDescRuleRow(); }
+  } catch (err) {
+    $('descRulesErr').textContent = 'Nie udało się wczytać reguł: ' + err.message;
+  }
+}
+
+function closeDescRules() { $('descRulesModal').classList.remove('visible'); }
+
+async function saveDescRules() {
+  const rules = [...$('descRulesBody').querySelectorAll('tr')].map(tr => ({
+    field: tr.querySelector('.dr-field').value,
+    value: tr.querySelector('.dr-value').value,
+    label: tr.querySelector('.dr-label').value,
+    ignore: tr.querySelector('.dr-ignore').checked,
+  })).filter(r => r.value.trim() !== '');
+  try {
+    const res = await fetch('/desc-rules', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(rules) });
+    if (!res.ok) { throw new Error('HTTP ' + res.status); }
+    closeDescRules();
+    setStatus('Zapisano reguły opisów (' + rules.length + ').', 'done');
+  } catch (err) {
+    $('descRulesErr').textContent = 'Błąd zapisu: ' + err.message;
+  }
 }
 
 async function doSearch() {
